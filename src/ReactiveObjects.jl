@@ -120,8 +120,21 @@ function restore! end
     maybeunwrap(getfield(data(obj), unval(x)))
 end
 @inline Base.setproperty!(obj::ReactiveObject, x::Symbol, val) = Base.setproperty!(obj, Val(x), val)
+@inline _copy_field!(obj, x, storage, val) = begin
+    try
+        rcopy!(storage, val)
+    catch
+        # A copy can write part of an array or tuple before throwing.
+        invalidatedependants!(obj, x)
+        rethrow()
+    end
+end
+# A same-typed RefValue assignment replaces one value atomically. Keep this
+# common scalar path outside an exception handler; there is no partial copy.
+@inline _copy_field!(obj, x, storage::Base.RefValue{T}, val::T) where {T} = rcopy!(storage, val)
+@inline _copy_field!(obj, x, storage::Base.RefValue{T}, val::Base.RefValue{T}) where {T} = rcopy!(storage, val)
 @inline Base.setproperty!(obj::ReactiveObject, x::Val, val) = begin
-    rcopy!(getfield(data(obj), unval(x)), val)
+    _copy_field!(obj, x, getfield(data(obj), unval(x)), val)
     if isvalid(obj, x) 
         invalidatedependants!(obj, x)
     else
@@ -138,7 +151,12 @@ end
 @inline Base.dotgetproperty(obj::ReactiveObject, x::Symbol) = ReactiveProperty(x, obj)
 @inline Base.materialize!(dest::ReactiveProperty, bc::Base.Broadcast.Broadcasted{<:Any}) = begin 
     x, obj = name(dest), parent(dest)
-    Base.materialize!(maybeunwrap(getfield(data(obj), unval(x))), bc)
+    try
+        Base.materialize!(maybeunwrap(getfield(data(obj), unval(x))), bc)
+    catch
+        invalidatedependants!(obj, x)
+        rethrow()
+    end
     if isvalid(obj, x) 
         invalidatedependants!(obj, x)
     else
@@ -168,9 +186,25 @@ Reactive copy: copy `val` into `dest` in-place, dispatching by type.
     copy!(x, val)
 end
 @inline rcopy!(::Function, ::Function) = nothing
+function _invalidate_computed!(obj::ReactiveObject)
+    for (i, field) in enumerate(keys(data(obj)))
+        # Inputs have no generated compute! method and must remain readable.
+        if applicable(compute!, obj, Val(field))
+            @inbounds valid(obj)[i] = false
+        end
+    end
+    return nothing
+end
 @inline rcopy!(x::ReactiveObject, val::ReactiveObject) = begin
+    result = try
+        rcopy!(data(x), data(val))
+    catch
+        _invalidate_computed!(x)
+        rethrow()
+    end
+    # Publish validity only after all stored data has copied successfully.
     rcopy!(valid(x), valid(val))
-    rcopy!(data(x), data(val))
+    result
 end
 @inline rcopy!(x::Ref{T}, val::T) where {T} = (x[] = val)
 @inline rcopy!(x::Ref{T}, val::Ref{T}) where {T} = (x[] = val[])
@@ -340,7 +374,33 @@ _process_dep!(stmt, i, rhs_args, info, __module__) = begin
     slhs, srhs = stmt.args
     Meta.isexpr(stmt, :(.=)) && (rhs_args[i] = xeq(slhs, xcall(mymaterialize, srhs)))
     dependency!(slhs, srhs; info)
+    inputs = Set{Int}()
+    referenced_fields!(inputs, srhs; info)
+    push!(info.constructor_steps, (outputs=map(s -> info.idxs[s], lhs_symbols(slhs)), inputs=inputs))
     def!(slhs, stmt; info)
+end
+referenced_fields!(fields, x; info) = nothing
+referenced_fields!(fields, x::Symbol; info) = haskey(info.idxs, x) && push!(fields, info.idxs[x])
+referenced_fields!(fields, x::Expr; info) = foreach(arg -> referenced_fields!(fields, arg; info), x.args)
+
+# The constructor follows Julia's source order. A later overlapping assignment
+# can therefore leave an earlier consumer's stored value stale before its first
+# read. Track that validity without running any additional user computations.
+function constructor_validity(info)
+    last_write = zeros(Int, length(info.names))
+    for (i, step) in enumerate(info.constructor_steps), output in step.outputs
+        last_write[output] = i
+    end
+    flags = fill(true, length(info.names))
+    for (i, step) in enumerate(info.constructor_steps)
+        outputs = Set(step.outputs)
+        coherent = all(field -> field in outputs || (last_write[field] <= i && flags[field]), step.inputs)
+        for output in step.outputs
+            flags[output] = coherent
+        end
+    end
+    flags[1:info.ninputs] .= true
+    return flags
 end
 coidxs!(i, lhs::Expr; info) = begin
     @assert Meta.isexpr(lhs, (:tuple, :parameters))
@@ -373,31 +433,77 @@ def!(target::Symbol, stmt; info) = if info.idxs[target] > length(info.restmts)
     else
         Expr(stmt.head, llhs, rhs)
     end
-    push!(info.restmts, xblock(restmt, [:($V[$idx] = true) for idx in coidxs]...))
+    # A recipe can overwrite an already-valid co-output. Its consumers must
+    # become invalid before the write, including when a copy throws midway.
+    push!(info.restmts, xblock(
+        [:($V[$idx] && $(xcall(invalidatedependants!, :__self__, QuoteNode(info.names[idx])))) for idx in coidxs]...,
+        [:($V[$idx] = false) for idx in coidxs if idx > info.ninputs]...,
+        restmt,
+        [:($V[$idx] = true) for idx in coidxs]...,
+    ))
+    push!(info.recipe_dependencies, copy(info.dependencies[i]))
+    push!(info.recipe_ancestors, copy(info.alldependencies[i]))
     @assert length(info.coidxs) == length(info.restmts) == i (length(info.restmts), i)
-    alldependencies = sort(
-        collect(info.alldependencies[i]); 
-        lt=(j, k)->if k in info.coidxs[j] && j ∉ info.coidxs[k]
-            true
-        elseif j in info.coidxs[k] && k ∉ info.coidxs[j]
-            false
-        else
-            j < k
+end
+
+# Dependencies keep their first recipe, while a later tuple recipe may also
+# write them. Schedule those writers before readers whenever the writer does
+# not itself need the earlier value. This is a graph order, not a pairwise
+# sort comparator (the latter is not transitive for overlapping tuples).
+function evaluation_order(indices; info)
+    selected = Set(indices)
+    state = Dict{Int,Int}()
+    order = Int[]
+    function visit(i)
+        get(state, i, 0) == 2 && return true
+        get(state, i, 0) == 1 && return false
+        state[i] = 1
+        for field in (i, info.recipe_dependencies[i]...)
+            for writer in info.writers[field]
+                writer in selected || continue
+                writer == i && continue
+                i in info.recipe_ancestors[writer] && continue
+                visit(writer) || return false
+            end
         end
+        for dependency in sort(collect(info.recipe_dependencies[i]))
+            dependency in selected || continue
+            visit(dependency) || return false
+        end
+        state[i] = 2
+        push!(order, i)
+        return true
+    end
+    for i in sort(collect(indices))
+        # Cyclic overwrite preferences have no topological order. Preserve
+        # source/dependency order for such repeated assignments.
+        visit(i) || return sort(collect(indices))
+    end
+    return order
+end
+
+function evaluation_step(i; info)
+    V, D = xvalid(), xdata()
+    # Reload recipe inputs after any grouped write. Cached scalar locals from
+    # an earlier step may no longer agree with the stored co-output values.
+    xblock(
+        [:($(info.names[j]) = $maybeunwrap(getfield($D, $j)))
+            for j in sort(collect(info.recipe_dependencies[i]))]...,
+        info.restmts[i],
     )
+end
+
+function compute_def!(i; info)
+    V, D = xvalid(), xdata()
+    target = info.names[i]
+    alldependencies = evaluation_order(info.recipe_ancestors[i]; info)
     push!(info.defs, xeqinline(
         xcall(compute!, info.xobj, :(::Val{$(Meta.quot(target))})), 
         xblock(
             :($V = $valid(__self__)),
             :($D = $data(__self__)),
-            [
-                xblock(
-                    :($V[$idx] || $restmt),
-                    :($name = $maybeunwrap(getfield($D, $idx)))
-                )
-                for (idx, restmt, name) in zip(alldependencies, view(info.restmts, alldependencies), view(info.names, alldependencies))
-            ]...,
-            info.restmts[i],
+            [:($V[$idx] || $(evaluation_step(idx; info))) for idx in alldependencies]...,
+            evaluation_step(i; info),
         )
     ))
 end
@@ -456,8 +562,13 @@ reactive_expr(x::Expr; __module__) = begin
     alldependencies = [Set{Int}() for _ in names]
     # withpath = Set{Int}()
     restmts = Any[:($V[$idx] = true) for idx in eachindex(names)]
+    recipe_dependencies = [Set{Int}() for _ in names]
+    recipe_ancestors = [Set{Int}() for _ in names]
+    writers = Vector{Int}[]
+    constructor_steps = []
     defs = []
-    info = (;xobj, names, idxs, dependants, dependencies, coidxs, alldependants, alldependencies, restmts, defs)
+    ninputs = length(names)
+    info = (;xobj, names, idxs, dependants, dependencies, coidxs, alldependants, alldependencies, restmts, recipe_dependencies, recipe_ancestors, writers, constructor_steps, ninputs, defs)
     @assert Meta.isexpr(rhs, :block)
     stmts = []
     methods = []
@@ -470,29 +581,24 @@ reactive_expr(x::Expr; __module__) = begin
     for (i, stmt) in enumerate(rhs.args)
         _process_dep!(stmt, i, rhs.args, info, __module__)
     end
-    allalldependencies = sort(
-        1:length(names); 
-        lt=(j, k)->if k in info.coidxs[j] && j ∉ info.coidxs[k]
-            true
-        elseif j in info.coidxs[k] && k ∉ info.coidxs[j]
-            false
-        else
-            j < k
+    append!(writers, [Int[] for _ in names])
+    for (writer, outputs) in enumerate(coidxs), output in outputs
+        if writer != output && writer ∉ coidxs[output]
+            push!(writers[output], writer)
         end
-    )
+    end
+    for i in (ninputs + 1):length(names)
+        compute_def!(i; info)
+    end
+    allalldependencies = evaluation_order(eachindex(names); info)
     push!(info.defs, xeqinline(
         xcall(restore!, xobj; force=true), 
         xblock(
             :($V = $valid(__self__)),
             :(force && ($V .= false)),
             :($D = $data(__self__)),
-            [
-                xblock(
-                    :($V[$idx] || $restmt),
-                    :($name = $maybeunwrap(getfield($D, $idx)))
-                )
-                for (idx, restmt, name) in zip(allalldependencies, view(restmts, allalldependencies), view(names, allalldependencies))
-            ]...,
+            [:($V[$idx] || $(evaluation_step(idx; info))) for idx in allalldependencies]...,
+            isempty(allalldependencies) ? D : :($maybeunwrap(getfield($D, $(last(allalldependencies))))),
         )
     ))
     for (i, ad) in enumerate(alldependencies), j in ad
@@ -511,7 +617,7 @@ reactive_expr(x::Expr; __module__) = begin
         ))
     end
     push!(rhs.args, quote 
-        return $ReactiveObject($sig, fill(true, $(length(names))), $maybewrap((;$(names...))))
+        return $ReactiveObject($sig, $Bool[$(constructor_validity(info)...)], $maybewrap((;$(names...))))
     end)
     for (mi, method) in enumerate(methods)
         lhs, rhs = method!(method; info).args
