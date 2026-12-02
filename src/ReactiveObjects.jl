@@ -120,14 +120,21 @@ function restore! end
     maybeunwrap(getfield(data(obj), unval(x)))
 end
 @inline Base.setproperty!(obj::ReactiveObject, x::Symbol, val) = Base.setproperty!(obj, Val(x), val)
-@inline Base.setproperty!(obj::ReactiveObject, x::Val, val) = begin
+@inline _copy_field!(obj, x, storage, val) = begin
     try
-        rcopy!(getfield(data(obj), unval(x)), val)
+        rcopy!(storage, val)
     catch
         # A copy can write part of an array or tuple before throwing.
         invalidatedependants!(obj, x)
         rethrow()
     end
+end
+# A same-typed RefValue assignment replaces one value atomically. Keep this
+# common scalar path outside an exception handler; there is no partial copy.
+@inline _copy_field!(obj, x, storage::Base.RefValue{T}, val::T) where {T} = rcopy!(storage, val)
+@inline _copy_field!(obj, x, storage::Base.RefValue{T}, val::Base.RefValue{T}) where {T} = rcopy!(storage, val)
+@inline Base.setproperty!(obj::ReactiveObject, x::Val, val) = begin
+    _copy_field!(obj, x, getfield(data(obj), unval(x)), val)
     if isvalid(obj, x) 
         invalidatedependants!(obj, x)
     else
