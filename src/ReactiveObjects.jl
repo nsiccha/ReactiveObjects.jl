@@ -194,6 +194,17 @@ xblock(args...) = Expr(:block, args...)
 # I think there should be a better way to do this
 xcall(f::Function, args...; kwargs...) = xcall(Expr(:., @__MODULE__, Meta.quot(Symbol(f))), args...; kwargs...)
 
+# Keep the keyword block in the second AST slot when wrapping a call with
+# fcopy!. A do-block contributes its callback as the first positional argument
+# to the original function, after the destination and function passed to fcopy!.
+function _fcopy_expr(dest, call::Expr, leading_args...)
+    f, args... = call.args
+    parameters = !isempty(args) && Meta.isexpr(first(args), :parameters) ? popfirst!(args) : Expr(:parameters)
+    result = xcall(fcopy!, dest, f, leading_args..., args...)
+    result.args[2] = parameters
+    return result
+end
+
 """
     @reactive name(args...) = begin
         derived = f(args...)
@@ -352,11 +363,10 @@ def!(target::Symbol, stmt; info) = if info.idxs[target] > length(info.restmts)
     llhs = localize(lhs; info)
     restmt = if stmt.head == :(=) 
         if Meta.isexpr(rhs, :call)
-            xcall(fcopy!, llhs, rhs.args...)
+            _fcopy_expr(llhs, rhs)
         elseif stmt.head == :(=) && Meta.isexpr(rhs, :do)
             pcall, c = rhs.args
-            f, args... = pcall.args
-            xcall(fcopy!, llhs, f, c, args...)
+            _fcopy_expr(llhs, pcall, c)
         else
             xcall(rcopy!, llhs, rhs)
         end
