@@ -121,7 +121,13 @@ function restore! end
 end
 @inline Base.setproperty!(obj::ReactiveObject, x::Symbol, val) = Base.setproperty!(obj, Val(x), val)
 @inline Base.setproperty!(obj::ReactiveObject, x::Val, val) = begin
-    rcopy!(getfield(data(obj), unval(x)), val)
+    try
+        rcopy!(getfield(data(obj), unval(x)), val)
+    catch
+        # A copy can write part of an array or tuple before throwing.
+        invalidatedependants!(obj, x)
+        rethrow()
+    end
     if isvalid(obj, x) 
         invalidatedependants!(obj, x)
     else
@@ -138,7 +144,12 @@ end
 @inline Base.dotgetproperty(obj::ReactiveObject, x::Symbol) = ReactiveProperty(x, obj)
 @inline Base.materialize!(dest::ReactiveProperty, bc::Base.Broadcast.Broadcasted{<:Any}) = begin 
     x, obj = name(dest), parent(dest)
-    Base.materialize!(maybeunwrap(getfield(data(obj), unval(x))), bc)
+    try
+        Base.materialize!(maybeunwrap(getfield(data(obj), unval(x))), bc)
+    catch
+        invalidatedependants!(obj, x)
+        rethrow()
+    end
     if isvalid(obj, x) 
         invalidatedependants!(obj, x)
     else
@@ -168,9 +179,25 @@ Reactive copy: copy `val` into `dest` in-place, dispatching by type.
     copy!(x, val)
 end
 @inline rcopy!(::Function, ::Function) = nothing
+function _invalidate_computed!(obj::ReactiveObject)
+    for (i, field) in enumerate(keys(data(obj)))
+        # Inputs have no generated compute! method and must remain readable.
+        if applicable(compute!, obj, Val(field))
+            @inbounds valid(obj)[i] = false
+        end
+    end
+    return nothing
+end
 @inline rcopy!(x::ReactiveObject, val::ReactiveObject) = begin
+    result = try
+        rcopy!(data(x), data(val))
+    catch
+        _invalidate_computed!(x)
+        rethrow()
+    end
+    # Publish validity only after all stored data has copied successfully.
     rcopy!(valid(x), valid(val))
-    rcopy!(data(x), data(val))
+    result
 end
 @inline rcopy!(x::Ref{T}, val::T) where {T} = (x[] = val)
 @inline rcopy!(x::Ref{T}, val::Ref{T}) where {T} = (x[] = val[])
